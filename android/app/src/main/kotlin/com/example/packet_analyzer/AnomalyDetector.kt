@@ -58,6 +58,32 @@ object AnomalyDetector {
     // COMMIT 2: packet counter drives periodic cooldown map cleanup
     private val packetCount = AtomicInteger(0)
 
+    // Repeats of one finding about one host collapse into a single alert per window, the same
+    // aggregation Snort calls event filtering. Without it a tunnel raises one alert per query.
+    private val alertSuppression = ConcurrentHashMap<String, Long>()
+    private const val ALERT_SUPPRESS_MS = 10_000L
+
+    // The app behind the packet being analysed; analysis runs on one thread
+    private var currentApp = ""
+
+    private const val HLL_REGISTERS = 256
+    private const val MAX_FLOOD_TARGETS = 64
+    private const val DISTRIBUTED_FLOOD_PACKETS = 300
+    private const val DISTRIBUTED_SOURCE_SHARE = 0.5
+    private const val ARP_MAC_WINDOW_MS = 60_000L
+    private const val MAX_ARP_ENTRIES = 4096
+    private const val DNS_LONG_NAME = 50
+    private const val DNS_ZONE_WINDOW_MS = 60_000L
+    private const val DNS_ZONE_LONG_NAMES = 10L
+    private const val MAX_DNS_ZONES = 256
+
+    // Peak per-window counts since the last adaptive sample
+    private val peakPorts = AtomicInteger(0)
+    private val peakSyn = AtomicInteger(0)
+    private val peakConnections = AtomicInteger(0)
+    @Volatile private var lastAdaptiveSample = 0L
+    private const val ADAPTIVE_SAMPLE_MS = 1_000L
+
     // COMMIT 7: adaptive thresholds replace all hard-coded comparison values
     val adaptiveThresholds = AdaptiveThresholdManager()
 
@@ -71,7 +97,7 @@ object AnomalyDetector {
         var mean: Double = 0.0,
         var variance: Double = 0.0,
         var count: Int = 0,
-        var lastUpdate: Long = System.currentTimeMillis()
+        var lastUpdate: Long = PacketClock.now()
     )
 
     private data class TrafficStatistics(
@@ -100,6 +126,10 @@ object AnomalyDetector {
     private val synFloodTracker = ConcurrentHashMap<String, SynFloodTracker>()
     private val connectionTracker = ConcurrentHashMap<String, ConnectionRateTracker>()
     private val arpCache = ConcurrentHashMap<String, String>()
+    private val macClaims = ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>()
+    private val longNames = object : LinkedHashMap<String, LongArray>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LongArray>?) = size > MAX_DNS_ZONES
+    }
     private val dnsQueryTracker = DnsQueryTracker()
 
     data class Anomaly(
@@ -109,35 +139,36 @@ object AnomalyDetector {
         val sourceIp: String? = null,
         val destinationIp: String? = null,
         val details: Map<String, Any> = emptyMap(),
-        val timestamp: Long = System.currentTimeMillis()
+        val timestamp: Long = PacketClock.now()
     )
 
     enum class AnomalyType {
         PORT_SCAN, SYN_FLOOD, ARP_SPOOFING, DNS_TUNNELING, CONNECTION_FLOOD,
-        UNUSUAL_TRAFFIC, MALFORMED_PACKET, HIGH_ENTROPY_PAYLOAD, COVERT_CHANNEL
+        UNUSUAL_TRAFFIC, MALFORMED_PACKET, HIGH_ENTROPY_PAYLOAD, COVERT_CHANNEL, ANALYSIS_OVERLOAD,
+        DISTRIBUTED_FLOOD
     }
 
     enum class Severity { LOW, MEDIUM, HIGH, CRITICAL }
 
     private data class PortScanTracker(
         var ports: MutableSet<Int> = mutableSetOf(),
-        var firstSeen: Long = System.currentTimeMillis(),
-        var lastSeen: Long = System.currentTimeMillis()
+        var firstSeen: Long = PacketClock.now(),
+        var lastSeen: Long = PacketClock.now()
     )
 
     private data class SynFloodTracker(
         var synCount: Int = 0,
-        var windowStart: Long = System.currentTimeMillis()
+        var windowStart: Long = PacketClock.now()
     )
 
     private data class ConnectionRateTracker(
         var connections: Int = 0,
-        var windowStart: Long = System.currentTimeMillis()
+        var windowStart: Long = PacketClock.now()
     )
 
     private data class DnsQueryTracker(
         var queries: Int = 0,
-        var windowStart: Long = System.currentTimeMillis(),
+        var windowStart: Long = PacketClock.now(),
         var domains: MutableSet<String> = mutableSetOf()
     )
 
@@ -165,7 +196,7 @@ object AnomalyDetector {
     }
 
     fun calculateAnomalyScore(packetInfo: Map<String, Any>): Double {
-        val sourceIp = packetInfo["sourceIp"] as? String ?: ""
+        val sourceIp = AppContext.principal(packetInfo)
         val destIp = (packetInfo["destinationIp"] ?: packetInfo["destinationAddress"]) as? String ?: ""
 
         val portScanScore = portScans[sourceIp]?.let {
@@ -186,13 +217,6 @@ object AnomalyDetector {
     // === Core Analysis ===
     fun analyzePacket(packetInfo: Map<String, Any>, payload: ByteArray? = null) {
         try {
-            // COMMIT 10: during the 60-second learning period only record observations,
-            // never fire alerts — prevents the first-minute false positive flood
-            if (adaptiveThresholds.isInLearningPeriod()) {
-                recordObservationsOnly(packetInfo)
-                return
-            }
-
             // COMMIT 2: periodic cleanup of the cooldown map to prevent unbounded growth
             if (packetCount.incrementAndGet() % 1000 == 0) clearStaleEntropyCooldowns()
 
@@ -201,20 +225,41 @@ object AnomalyDetector {
             val protocol = packetInfo["protocol"] as? String ?: return
             val destPort = (packetInfo["destinationPort"] as? Int) ?: 0
             val flags = packetInfo["flags"] as? String ?: ""
+            val hasAck = flags.contains("ACK")
+            val principal = AppContext.principal(packetInfo)
+            currentApp = AppContext.app(packetInfo)
 
             // === 1. Basic Rule-Based Detection ===
-            if (protocol == "TCP" && destPort > 0) detectPortScan(sourceIp, destPort, destIp)
-            if (protocol == "TCP" && flags.contains("SYN") && !flags.contains("ACK")) detectSynFlood(destIp)
-            if (protocol == "TCP" && flags.contains("SYN")) detectConnectionFlood(sourceIp)
+            // These trackers also run during the learning period, when reportAnomaly mutes their
+            // alerts: the baseline can only be learned from counters that are actually counting.
+            // Probes and connection attempts leave ACK clear. Counting ACKed packets as well would
+            // read a busy server's replies, each to its own ephemeral port, as a port scan.
+            if (protocol == "TCP" && destPort > 0 && !hasAck) detectPortScan(principal, destPort, destIp)
+            if (protocol == "TCP" && flags.contains("SYN") && !hasAck) {
+                detectSynFlood(destIp)
+                detectConnectionFlood(principal, AppContext.limitFactor(packetInfo))
+            }
+            detectDistributedFlood(sourceIp, destIp, protocol, flags)
+            FlowDetectors.inspect(packetInfo, payload, ::reportAnomaly)
+            sampleAdaptiveBaseline()
+
+            // COMMIT 10: during the 60-second learning period never fire alerts,
+            // which prevents the first-minute false positive flood
+            if (adaptiveThresholds.isInLearningPeriod()) return
+
             if (protocol == "TCP" && flags.isNotEmpty()) detectMalformedTcpFlags(sourceIp, destIp, flags)
             if (protocol == "UDP" && destPort == 53) {
                 val dnsData = packetInfo["dnsData"] as? Map<String, String>
-                detectDnsTunneling(dnsData?.get("queryName") ?: "")
+                detectDnsTunneling(dnsData?.get("queryName") ?: "", sourceIp, destIp)
             }
             if (protocol == "ARP") detectArpSpoofing(packetInfo)
 
+            // Signature and rule payload predicates skip ciphertext. Header, port, rate and
+            // size predicates still apply to those packets.
+            val inspectable = if (packetInfo["encrypted"] == true) null else payload
+
             // === 2. Signature-Based Detection ===
-            val signatureMatches = SignatureDatabase.matchSignatures(packetInfo, payload)
+            val signatureMatches = SignatureDatabase.matchSignatures(packetInfo, inspectable)
             for (match in signatureMatches) {
                 reportAnomaly(
                     Anomaly(
@@ -241,7 +286,7 @@ object AnomalyDetector {
             }
 
             // === 3. Rule Engine Detection ===
-            val ruleMatches = RuleEngine.evaluateRules(packetInfo, payload)
+            val ruleMatches = RuleEngine.evaluateRules(packetInfo, inspectable)
             for (match in ruleMatches) {
                 reportAnomaly(
                     Anomaly(
@@ -264,11 +309,12 @@ object AnomalyDetector {
             }
 
             // === 4. Entropy-Based Detection ===
-            if (payload != null && payload.size >= MIN_PAYLOAD_SIZE_FOR_ENTROPY) {
+            if (inspectable != null && inspectable.size >= MIN_PAYLOAD_SIZE_FOR_ENTROPY) {
                 val appName = packetInfo["appName"] as? String
-                checkDnsTunneling(payload, protocol, sourceIp, destIp)
-                checkHighEntropyPayload(payload, protocol, appName, sourceIp, destIp)
-                (packetInfo as? MutableMap<String, Any>)?.put("entropyScore", calculateEntropy(payload))
+                val outgoing = packetInfo["direction"] == "outgoing"
+                checkDnsTunneling(inspectable, appName, sourceIp, destIp)
+                checkHighEntropyPayload(inspectable, protocol, appName, outgoing, sourceIp, destIp)
+                (packetInfo as? MutableMap<String, Any>)?.put("entropyScore", calculateEntropy(inspectable))
             }
 
             // === 5. ML-Based Detection (Stubs) ===
@@ -278,26 +324,22 @@ object AnomalyDetector {
             updateBehavioralModels(packetInfo)
             updateAdaptiveThresholds()
 
-            // === 6. Record adaptive baseline observations (COMMIT 8) ===
-            adaptiveThresholds.recordObservation(
-                portScans = getCurrentPortScanRate(),
-                synRate = getCurrentSynRate(),
-                connectionRate = getCurrentConnectionRate(),
-                dnsRate = getCurrentDnsRate(),
-                arpRate = getCurrentArpRate()
-            )
-
         } catch (e: Exception) {
             Log.e(TAG, "Error analyzing packet: ${e.message}")
         }
     }
 
-    // COMMIT 10: record observations without running any detection logic
-    private fun recordObservationsOnly(packetInfo: Map<String, Any>) {
+    // Feeds the adaptive manager once per second with the peak count each tracker reached.
+    // A per-packet sample of a counter still climbing inside its window lets an attack raise
+    // its own threshold faster than the counter can reach it.
+    private fun sampleAdaptiveBaseline() {
+        val now = PacketClock.now()
+        if (now - lastAdaptiveSample < ADAPTIVE_SAMPLE_MS) return
+        lastAdaptiveSample = now
         adaptiveThresholds.recordObservation(
-            portScans = getCurrentPortScanRate(),
-            synRate = getCurrentSynRate(),
-            connectionRate = getCurrentConnectionRate(),
+            portScans = peakPorts.getAndSet(0),
+            synRate = peakSyn.getAndSet(0),
+            connectionRate = peakConnections.getAndSet(0),
             dnsRate = getCurrentDnsRate(),
             arpRate = getCurrentArpRate()
         )
@@ -305,7 +347,7 @@ object AnomalyDetector {
 
     // === Basic Detection Functions ===
     private fun detectPortScan(sourceIp: String, port: Int, destIp: String) {
-        val now = System.currentTimeMillis()
+        val now = PacketClock.now()
         val tracker = portScans.getOrPut(sourceIp) { PortScanTracker() }
 
         if (now - tracker.firstSeen > PORT_SCAN_WINDOW_MS) {
@@ -314,6 +356,7 @@ object AnomalyDetector {
         }
         tracker.ports.add(port)
         tracker.lastSeen = now
+        peakPorts.accumulateAndGet(tracker.ports.size, ::maxOf)
 
         // COMMIT 7: use adaptive threshold instead of hard-coded constant
         if (tracker.ports.size >= adaptiveThresholds.portScanThreshold) {
@@ -329,7 +372,7 @@ object AnomalyDetector {
     }
 
     private fun detectSynFlood(targetIp: String) {
-        val now = System.currentTimeMillis()
+        val now = PacketClock.now()
         val tracker = synFloodTracker.getOrPut(targetIp) { SynFloodTracker() }
 
         if (now - tracker.windowStart > 1000) {
@@ -337,6 +380,7 @@ object AnomalyDetector {
             tracker.windowStart = now
         }
         tracker.synCount++
+        peakSyn.accumulateAndGet(tracker.synCount, ::maxOf)
         // COMMIT 7: use adaptive threshold
         if (tracker.synCount >= adaptiveThresholds.synFloodThreshold) {
             reportAnomaly(
@@ -346,21 +390,84 @@ object AnomalyDetector {
         }
     }
 
-    private fun detectConnectionFlood(sourceIp: String) {
-        val now = System.currentTimeMillis()
-        val tracker = connectionTracker.getOrPut(sourceIp) { ConnectionRateTracker() }
+    private fun detectConnectionFlood(principal: String, limitFactor: Double) {
+        val now = PacketClock.now()
+        val tracker = connectionTracker.getOrPut(principal) { ConnectionRateTracker() }
 
         if (now - tracker.windowStart > 1000) {
             tracker.connections = 0
             tracker.windowStart = now
         }
         tracker.connections++
+        peakConnections.accumulateAndGet(tracker.connections, ::maxOf)
         // COMMIT 7: use adaptive threshold
-        if (tracker.connections >= adaptiveThresholds.connectionRateThreshold) {
+        if (tracker.connections >= adaptiveThresholds.connectionRateThreshold * limitFactor) {
             reportAnomaly(
-                Anomaly(AnomalyType.CONNECTION_FLOOD, Severity.HIGH, "Connection flood detected", sourceIp = sourceIp)
+                Anomaly(AnomalyType.CONNECTION_FLOOD, Severity.HIGH, "Connection flood detected", sourceIp = principal)
             )
             tracker.connections = 0
+        }
+    }
+
+    // A spoofed flood gives every packet a new source, so no per-source count ever fills. What gives
+    // it away is many packets at one target from improbably many sources. The source count is a
+    // HyperLogLog sketch: constant memory, which a flood of new addresses cannot exhaust.
+    private class TargetSketch {
+        var windowStart = 0L
+        var packets = 0
+        val registers = ByteArray(HLL_REGISTERS)
+
+        fun clear(now: Long) {
+            windowStart = now
+            packets = 0
+            registers.fill(0)
+        }
+
+        fun add(source: String) {
+            var h = source.hashCode()
+            h = (h xor (h ushr 16)) * -0x7a143595
+            h = (h xor (h ushr 13)) * -0x3d4d51cb
+            h = h xor (h ushr 16)
+            val register = h ushr 24
+            val rank = (Integer.numberOfLeadingZeros(h shl 8 or 0x80) + 1).toByte()
+            if (rank > registers[register]) registers[register] = rank
+        }
+
+        fun distinctSources(): Double {
+            var sum = 0.0
+            var zeros = 0
+            for (r in registers) {
+                sum += 1.0 / (1L shl r.toInt())
+                if (r.toInt() == 0) zeros++
+            }
+            val m = HLL_REGISTERS.toDouble()
+            val estimate = 0.7182 * m * m / sum
+            return if (estimate <= 2.5 * m && zeros > 0) m * kotlin.math.ln(m / zeros) else estimate
+        }
+    }
+
+    private val targetSketches = object : LinkedHashMap<String, TargetSketch>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TargetSketch>?) = size > MAX_FLOOD_TARGETS
+    }
+
+    private fun detectDistributedFlood(sourceIp: String, destIp: String, protocol: String, flags: String) {
+        // Replies carry ACK, so a busy server answering many clients does not count against them
+        if (protocol == "TCP" && flags.contains("ACK")) return
+        if (protocol != "TCP" && protocol != "UDP" && protocol != "ICMP") return
+        val now = PacketClock.now()
+        val sketch = targetSketches.getOrPut(destIp) { TargetSketch() }
+        if (now - sketch.windowStart > 1000) sketch.clear(now)
+        sketch.packets++
+        sketch.add(sourceIp)
+        if (sketch.packets >= DISTRIBUTED_FLOOD_PACKETS && sketch.distinctSources() >= sketch.packets * DISTRIBUTED_SOURCE_SHARE) {
+            reportAnomaly(
+                Anomaly(
+                    AnomalyType.DISTRIBUTED_FLOOD, Severity.CRITICAL,
+                    "Flood at one target from about ${sketch.distinctSources().toInt()} sources: spoofed or distributed",
+                    destinationIp = destIp
+                )
+            )
+            sketch.clear(now)
         }
     }
 
@@ -368,6 +475,7 @@ object AnomalyDetector {
         payload: ByteArray,
         protocol: String,
         appName: String?,
+        outgoing: Boolean,
         sourceIp: String,
         destinationIp: String
     ) {
@@ -375,16 +483,22 @@ object AnomalyDetector {
         if (protocol.isEmpty()) return
         // COMMIT 4: skip known compressed/encrypted binary formats
         if (isKnownCompressedFormat(payload)) return
-        // COMMIT 1: skip protocols that legitimately always produce high entropy
-        if (protocol.uppercase() in ENTROPY_ALLOWLIST) return
+        // COMMIT 1: skip protocols that legitimately always produce high entropy. The record's
+        // protocol field holds the transport (TCP/UDP), so the application name is what to test.
+        if (appName != null && ENTROPY_ALLOWLIST.any { it.equals(appName, ignoreCase = true) }) return
+
+        // High entropy only means something where cleartext is expected. A download is usually
+        // compressed, so HTTP is judged on the upload side, and an unknown port proves nothing:
+        // most mobile apps speak their own encrypted protocol on one.
+        val cleartextExpected = (appName == "HTTP" || appName == "DNS") && outgoing
+        if (protocol != "ICMP" && !cleartextExpected) return
 
         val entropy = calculateEntropy(payload)
 
         // Determine whether this packet's entropy would qualify for any alert
         val wouldAlert = when {
             protocol == "ICMP" && entropy > 6.0 -> true
-            (protocol == "HTTP" || protocol == "DNS") && entropy > ENTROPY_THRESHOLD_SUSPICIOUS -> true
-            entropy > ENTROPY_THRESHOLD_HIGH -> true
+            cleartextExpected && entropy > ENTROPY_THRESHOLD_SUSPICIOUS -> true
             else -> false
         }
 
@@ -399,7 +513,7 @@ object AnomalyDetector {
         }
 
         // COMMIT 2: cooldown — same source suppressed for 30 s after an alert
-        val now = System.currentTimeMillis()
+        val now = PacketClock.now()
         val lastAlert = entropyAlertCooldown[sourceIp] ?: 0L
         if (now - lastAlert < ENTROPY_COOLDOWN_MS) return
         entropyAlertCooldown[sourceIp] = now
@@ -414,29 +528,20 @@ object AnomalyDetector {
                     destinationIp = destinationIp
                 )
             )
-            (protocol == "HTTP" || protocol == "DNS") && entropy > ENTROPY_THRESHOLD_HIGH -> reportAnomaly(
+            cleartextExpected && entropy > ENTROPY_THRESHOLD_HIGH -> reportAnomaly(
                 Anomaly(
                     type = AnomalyType.HIGH_ENTROPY_PAYLOAD,
                     severity = Severity.HIGH,
-                    description = "High entropy ${"%.2f".format(entropy)} in $protocol payload — possible exfiltration",
+                    description = "High entropy ${"%.2f".format(entropy)} in $appName payload — possible exfiltration",
                     sourceIp = sourceIp,
                     destinationIp = destinationIp
                 )
             )
-            (protocol == "HTTP" || protocol == "DNS") && entropy > ENTROPY_THRESHOLD_SUSPICIOUS -> reportAnomaly(
+            cleartextExpected && entropy > ENTROPY_THRESHOLD_SUSPICIOUS -> reportAnomaly(
                 Anomaly(
                     type = AnomalyType.HIGH_ENTROPY_PAYLOAD,
                     severity = Severity.MEDIUM,
-                    description = "Suspicious entropy ${"%.2f".format(entropy)} in $protocol payload",
-                    sourceIp = sourceIp,
-                    destinationIp = destinationIp
-                )
-            )
-            entropy > ENTROPY_THRESHOLD_HIGH -> reportAnomaly(
-                Anomaly(
-                    type = AnomalyType.HIGH_ENTROPY_PAYLOAD,
-                    severity = Severity.MEDIUM,
-                    description = "Unexpected high entropy ${"%.2f".format(entropy)} in $protocol — investigate",
+                    description = "Suspicious entropy ${"%.2f".format(entropy)} in $appName payload",
                     sourceIp = sourceIp,
                     destinationIp = destinationIp
                 )
@@ -444,8 +549,8 @@ object AnomalyDetector {
         }
     }
 
-    private fun checkDnsTunneling(payload: ByteArray, protocol: String, sourceIp: String, destinationIp: String) {
-        if (protocol != "DNS") return
+    private fun checkDnsTunneling(payload: ByteArray, appName: String?, sourceIp: String, destinationIp: String) {
+        if (appName != "DNS") return
         if (payload.size < MIN_PAYLOAD_SIZE_FOR_ENTROPY) return
         val entropy = calculateEntropy(payload)
 
@@ -459,7 +564,7 @@ object AnomalyDetector {
         }
 
         // COMMIT 2: cooldown check
-        val now = System.currentTimeMillis()
+        val now = PacketClock.now()
         val lastAlert = entropyAlertCooldown[sourceIp] ?: 0L
         if (now - lastAlert < ENTROPY_COOLDOWN_MS) return
         entropyAlertCooldown[sourceIp] = now
@@ -497,11 +602,21 @@ object AnomalyDetector {
         }
     }
 
-    private fun detectDnsTunneling(queryName: String) {
-        if (queryName.isEmpty()) return
-        if (queryName.length > 50) {
+    // CDNs and ad networks put hashes in their names, so one long name means nothing. A tunnel needs
+    // many of them under one zone to carry anything at all.
+    private fun detectDnsTunneling(queryName: String, sourceIp: String, destinationIp: String) {
+        if (queryName.length <= DNS_LONG_NAME) return
+        val now = PacketClock.now()
+        val zone = queryName.trimEnd('.').split('.').takeLast(2).joinToString(".")
+        val burst = longNames.getOrPut(zone) { longArrayOf(now, 0L) }
+        if (now - burst[0] > DNS_ZONE_WINDOW_MS) {
+            burst[0] = now
+            burst[1] = 0L
+        }
+        burst[1]++
+        if (burst[1] >= DNS_ZONE_LONG_NAMES) {
             reportAnomaly(
-                Anomaly(AnomalyType.DNS_TUNNELING, Severity.MEDIUM, "Suspicious DNS query: $queryName")
+                Anomaly(AnomalyType.DNS_TUNNELING, Severity.MEDIUM, "Many long DNS names under $zone: possible tunnel", sourceIp, destinationIp)
             )
         }
     }
@@ -520,7 +635,7 @@ object AnomalyDetector {
         val hasRst = flags.contains("RST")
         if (!hasSyn || (!hasFin && !hasRst)) return
 
-        val now = System.currentTimeMillis()
+        val now = PacketClock.now()
         val cooldownKey = "malformed:$sourceIp"
         val lastAlert = entropyAlertCooldown[cooldownKey] ?: 0L
         if (now - lastAlert < ENTROPY_COOLDOWN_MS) return
@@ -541,25 +656,35 @@ object AnomalyDetector {
     private fun detectArpSpoofing(packetInfo: Map<String, Any>) {
         val senderIp = packetInfo["senderIp"] as? String ?: return
         val senderMac = packetInfo["senderMac"] as? String ?: return
+        // An address probe claims nothing: any number of machines may send them
+        if (senderIp == "0.0.0.0") return
         val cached = arpCache[senderIp]
         if (cached != null && cached != senderMac) {
             reportAnomaly(
-                Anomaly(AnomalyType.ARP_SPOOFING, Severity.CRITICAL, "ARP spoofing from $senderIp")
+                Anomaly(AnomalyType.ARP_SPOOFING, Severity.CRITICAL, "ARP spoofing from $senderIp", senderIp)
             )
         }
         arpCache[senderIp] = senderMac
+
+        // A capture that starts after the poisoning never sees a binding change, but the poisoner's
+        // MAC still claims two addresses: its own and the one it is impersonating. A machine falling
+        // back to a link-local address before DHCP answers is doing nothing of the kind.
+        if (senderIp.startsWith("169.254.")) return
+        val now = PacketClock.now()
+        val claims = macClaims.getOrPut(senderMac) { ConcurrentHashMap() }
+        claims[senderIp] = now
+        claims.entries.removeIf { now - it.value > ARP_MAC_WINDOW_MS }
+        if (claims.size >= 2) {
+            reportAnomaly(
+                Anomaly(
+                    AnomalyType.ARP_SPOOFING, Severity.CRITICAL,
+                    "One MAC claims ${claims.size} addresses: possible ARP poisoning", senderIp
+                )
+            )
+        }
     }
 
     // === COMMIT 8: Rate extraction — feed the adaptive threshold manager ===
-
-    private fun getCurrentPortScanRate(): Int =
-        portScans.values.maxOfOrNull { it.ports.size } ?: 0
-
-    private fun getCurrentSynRate(): Int =
-        synFloodTracker.values.maxOfOrNull { it.synCount } ?: 0
-
-    private fun getCurrentConnectionRate(): Int =
-        connectionTracker.values.maxOfOrNull { it.connections } ?: 0
 
     private fun getCurrentDnsRate(): Int = dnsQueryTracker.queries
 
@@ -569,13 +694,41 @@ object AnomalyDetector {
 
     // === COMMIT 2: Entropy cooldown maintenance ===
     private fun clearStaleEntropyCooldowns() {
-        val cutoff = System.currentTimeMillis() - 300_000L
+        val cutoff = PacketClock.now() - 300_000L
         entropyAlertCooldown.entries.removeIf { it.value < cutoff }
     }
 
     // === Utility ===
     private fun reportAnomaly(anomaly: Anomaly) {
-        for (listener in anomalyListeners) listener(anomaly)
+        if (adaptiveThresholds.isInLearningPeriod()) return
+
+        val finding = anomaly.description.takeIf { it.startsWith("[") }?.substringBefore(']') ?: anomaly.type.name
+        val host = currentApp.ifEmpty { anomaly.sourceIp ?: anomaly.destinationIp ?: "" }
+        val key = "$finding|$host"
+        val now = PacketClock.now()
+        val last = alertSuppression[key]
+        if (last != null && now - last < ALERT_SUPPRESS_MS) return
+        alertSuppression[key] = now
+        if (alertSuppression.size > 4096) alertSuppression.entries.removeIf { now - it.value > ALERT_SUPPRESS_MS }
+
+        val named = if (currentApp.isEmpty()) anomaly else anomaly.copy(
+            description = "${anomaly.description} (app: $currentApp)",
+            details = anomaly.details + ("app" to currentApp)
+        )
+        for (listener in anomalyListeners) listener(named)
+    }
+
+    /** Skipped packets went unanalysed, and an attacker could cause that on purpose, so say so. */
+    fun reportAnalysisOverload(skippedPackets: Long) {
+        // This is about the analyser and not about whichever app happened to be last in the queue
+        currentApp = ""
+        reportAnomaly(
+            Anomaly(
+                AnomalyType.ANALYSIS_OVERLOAD, Severity.MEDIUM,
+                "Analysis skipped $skippedPackets packets under load",
+                details = mapOf("skippedPackets" to skippedPackets)
+            )
+        )
     }
 
     // === Stubs for future ML-based detection ===
@@ -587,6 +740,12 @@ object AnomalyDetector {
 
     // === Stats and Maintenance ===
     fun reset() {
+        FlowTable.reset()
+        FlowDetectors.reset()
+        targetSketches.clear()
+        macClaims.clear()
+        longNames.clear()
+        currentApp = ""
         portScans.clear()
         synFloodTracker.clear()
         connectionTracker.clear()
@@ -595,6 +754,11 @@ object AnomalyDetector {
         highEntropyPacketCount.clear()
         dnsHighEntropyCount.clear()
         entropyAlertCooldown.clear()
+        alertSuppression.clear()
+        peakPorts.set(0)
+        peakSyn.set(0)
+        peakConnections.set(0)
+        lastAdaptiveSample = 0L
         packetCount.set(0)
     }
 
@@ -606,11 +770,15 @@ object AnomalyDetector {
 
     // === Cleanup ===
     fun cleanup() {
-        val now = System.currentTimeMillis()
+        val now = PacketClock.now()
         portScans.entries.removeAll { now - it.value.lastSeen > 20000 }
         synFloodTracker.entries.removeAll { now - it.value.windowStart > 10000 }
         connectionTracker.entries.removeAll { now - it.value.windowStart > 10000 }
         clearStaleEntropyCooldowns()
+
+        // A spoofed ARP storm could otherwise fill these with made-up addresses
+        if (arpCache.size > MAX_ARP_ENTRIES) arpCache.clear()
+        if (macClaims.size > MAX_ARP_ENTRIES) macClaims.clear()
 
         // highEntropyPacketCount/dnsHighEntropyCount have no per-entry timestamp
         // (they're plain consecutive-hit counters keyed by source IP), so unlike

@@ -27,9 +27,23 @@ import java.util.concurrent.ConcurrentHashMap
 class ZdtunVpnService : VpnService() {
     companion object {
         private const val TAG = "ZdtunVpnService"
+        private const val TUN_BURST = 32
+        // The wait also ends when a packet arrives, so this only sets how often an idle relay wakes
+        private const val EVENT_WAIT_MS = 500
+        // Traffic on the tunnel never leaves the phone, so its MTU is free to choose. zdtun hands
+        // the client one segment per loop, so larger segments mean far fewer loops per megabyte.
+        private const val TUN_MTU = 10000
+        // A ConcurrentHashMap cannot hold null, so "looked up, no owner" needs its own value
+        private const val OWNER_UNRESOLVED = ""
         private var methodChannel: MethodChannel? = null
         private var packetSink: EventChannel.EventSink? = null
         private var anomalySink: EventChannel.EventSink? = null
+
+        // Evaluation builds only: split the overhead of forwarding, analysis and the UI stream
+        @Volatile var skipAnalysis = false
+        @Volatile var skipUi = false
+        @Volatile var soak = false
+        private const val SOAK_HEARTBEAT_MS = 600_000L
         private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
         fun setMethodChannel(channel: MethodChannel) {
@@ -58,10 +72,12 @@ class ZdtunVpnService : VpnService() {
     }
 
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var tunOutput: FileOutputStream? = null
     private var isRunning = false
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var zdtunInitialized = false
-    private val instanceHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var refuseEncryptedDns = true
+    private val analysisQueue = AnalysisQueue(::analyzeQueued, AnomalyDetector::reportAnalysisOverload)
 
     override fun onCreate() {
         super.onCreate()
@@ -146,7 +162,7 @@ class ZdtunVpnService : VpnService() {
                 .addDnsServer("2001:4860:4860::8844")  // Google DNS IPv6
 
                 .setSession("Andronet VPN")
-                .setMtu(1500)  // Standard MTU
+                .setMtu(TUN_MTU)
                 .setBlocking(false)
 
             // Exclude this app from VPN to prevent capturing own traffic
@@ -168,7 +184,7 @@ class ZdtunVpnService : VpnService() {
             Log.i(TAG, "VPN established with TUN fd: $tunFd")
 
             // Initialize zdtun
-            if (!ZdtunVpn.nativeInit(this, tunFd)) {
+            if (!ZdtunVpn.nativeInit(this, tunFd, TUN_MTU)) {
                 Log.e(TAG, "Failed to initialize zdtun")
                 stopSelf()
                 return
@@ -183,6 +199,18 @@ class ZdtunVpnService : VpnService() {
                 Log.i(TAG, "✅ PacketAnalysisManager started")
             } catch (e: Exception) {
                 Log.e(TAG, "❌ Failed to start PacketAnalysisManager: ${e.message}")
+            }
+            AppContext.setBrowsers(findBrowsers())
+            refuseEncryptedDns = !usesStrictPrivateDns()
+            analysisQueue.start()
+            if (BuildConfig.AUTOMATION && soak) {
+                SoakLog.start()
+                serviceScope.launch {
+                    while (isRunning) {
+                        SoakLog.heartbeat(analysisQueue.skippedPackets, analysisQueue.acceptedPackets)
+                        delay(SOAK_HEARTBEAT_MS)
+                    }
+                }
             }
 
             // Register anomaly listener to send anomalies to Flutter
@@ -200,13 +228,9 @@ class ZdtunVpnService : VpnService() {
             }
             Log.i(TAG, "✅ Anomaly listener registered")
 
-            // Start packet processing coroutines
+            // Start packet processing
             serviceScope.launch {
-                readFromTun()
-            }
-
-            serviceScope.launch {
-                processZdtunEvents()
+                runCaptureLoop()
             }
 
             Log.i(TAG, "ZdtunVpnService started successfully")
@@ -233,100 +257,58 @@ class ZdtunVpnService : VpnService() {
     }
 
     /**
-     * Read packets from TUN interface and forward to zdtun
+     * zdtun keeps one socket set and one reply buffer and is not thread-safe, so a single loop
+     * owns it: it drains the TUN, then lets zdtun service its sockets. nativeHandleEvents also
+     * waits on the TUN, so the loop sleeps only when neither side has anything to do.
      */
-    private suspend fun readFromTun() = withContext(Dispatchers.IO) {
+    private fun runCaptureLoop() {
         val inputStream = FileInputStream(vpnInterface!!.fileDescriptor)
-        val buffer = ByteBuffer.allocate(32767) // Max IP packet size
+        val buffer = ByteArray(32767) // Max IP packet size
 
-        Log.i(TAG, "Started reading from TUN")
+        Log.i(TAG, "Started capture loop")
 
         try {
             while (isRunning) {
-                buffer.clear()
-                val length = inputStream.read(buffer.array())
-
-                if (length > 0) {
-                    val packet = ByteArray(length)
-                    System.arraycopy(buffer.array(), 0, packet, 0, length)
-
-                    // Parse packet for logging/capturing
-                    val packetInfo = parsePacket(packet, isOutgoing = true)
-                    if (packetInfo != null) {
-                        val protocol = packetInfo["protocol"]
-                        val sourcePort = packetInfo["sourcePort"]
-                        val destPort = packetInfo["destinationPort"]
-
-                        // Per-packet diagnostic logging — debug builds only, avoids
-                        // paying string-formatting cost and logcat spam in release.
-                        if (BuildConfig.DEBUG) {
-                            when (protocol) {
-                                "SMTP", "IMAP", "IMAPS", "POP3", "POP3S", "ICMP" -> {
-                                    Log.i(TAG, "🔍 EMAIL/ICMP PACKET: $protocol " +
-                                            "${packetInfo["sourceIp"]}:$sourcePort → " +
-                                            "${packetInfo["destinationIp"]}:$destPort")
-                                }
-                                "TCP" -> {
-                                    when {
-                                        destPort == 25 || sourcePort == 25 -> Log.i(TAG, "📧 SMTP (port 25) detected")
-                                        destPort == 587 || sourcePort == 587 -> Log.i(TAG, "📧 SMTP (port 587) detected")
-                                        destPort == 143 || sourcePort == 143 -> Log.i(TAG, "📧 IMAP (port 143) detected")
-                                        destPort == 993 || sourcePort == 993 -> Log.i(TAG, "📧 IMAPS (port 993) detected")
-                                        destPort == 110 || sourcePort == 110 -> Log.i(TAG, "📧 POP3 (port 110) detected")
-                                        destPort == 995 || sourcePort == 995 -> Log.i(TAG, "📧 POP3S (port 995) detected")
-                                    }
-                                }
-                            }
-
-                            Log.d(TAG, "📤 TUN→zdtun: ${packetInfo["protocol"]} " +
-                                    "${packetInfo["sourceIp"]}:${packetInfo["sourcePort"]} → " +
-                                    "${packetInfo["destinationIp"]}:${packetInfo["destinationPort"]}")
-                        }
-
-                        // Send to Flutter for display (with raw packet for Phase 2 processing)
-                        sendPacketToFlutter(packetInfo, packet)
+                var drained = 0
+                while (drained < TUN_BURST) {
+                    val length = inputStream.read(buffer)
+                    if (length < 0) {
+                        Log.w(TAG, "TUN read returned $length, stopping")
+                        return
                     }
-
-                    // Forward packet to zdtun for processing
-                    ZdtunVpn.nativeHandlePacket(packet)
-                } else if (length < 0) {
-                    Log.w(TAG, "TUN read returned $length, stopping")
-                    break
+                    if (length == 0) break
+                    handleTunPacket(buffer.copyOf(length))
+                    drained++
                 }
-
-                // Yield to prevent blocking
-                yield()
+                // A full burst may have left more behind, so check the sockets without waiting
+                ZdtunVpn.nativeHandleEvents(if (drained == TUN_BURST) 0 else EVENT_WAIT_MS)
             }
         } catch (e: Exception) {
             if (isRunning) {
-                Log.e(TAG, "Error reading from TUN: ${e.message}", e)
+                Log.e(TAG, "Error in capture loop: ${e.message}", e)
             }
         } finally {
-            Log.i(TAG, "Stopped reading from TUN")
+            Log.i(TAG, "Stopped capture loop")
         }
     }
 
-    /**
-     * Process zdtun events (handles socket I/O, connections, etc.)
-     */
-    private suspend fun processZdtunEvents() = withContext(Dispatchers.IO) {
-        Log.i(TAG, "Started processing zdtun events")
+    private fun handleTunPacket(packet: ByteArray) {
+        if (refuseEncryptedDns && DnsVisibility.isEncryptedDns(packet)) return
+        offerForAnalysis(packet, isOutgoing = true)
+        ZdtunVpn.nativeHandlePacket(packet)
+    }
 
-        try {
-            while (isRunning) {
-                // Handle zdtun events with 100ms timeout
-                ZdtunVpn.nativeHandleEvents(100)
+    // The relay only hands packets over: record building, analysis and the UI run on the analysis
+    // thread, so none of them can slow forwarding down.
+    private fun offerForAnalysis(packet: ByteArray, isOutgoing: Boolean) {
+        if (BuildConfig.AUTOMATION && skipAnalysis) return
+        analysisQueue.offer(packet, isOutgoing, System.currentTimeMillis())
+    }
 
-                // Yield to prevent blocking
-                yield()
-            }
-        } catch (e: Exception) {
-            if (isRunning) {
-                Log.e(TAG, "Error processing zdtun events: ${e.message}", e)
-            }
-        } finally {
-            Log.i(TAG, "Stopped processing zdtun events")
-        }
+    private fun analyzeQueued(item: AnalysisQueue.Item) {
+        PacketClock.set(item.capturedAtMs)
+        val packetInfo = parsePacket(item.packet, item.isOutgoing, item.capturedAtMs) ?: return
+        sendPacketToFlutter(packetInfo, item.packet)
     }
 
     /**
@@ -336,36 +318,39 @@ class ZdtunVpnService : VpnService() {
     @Suppress("unused")
     fun sendPacketToVpn(packet: ByteArray) {
         try {
-            val outputStream = FileOutputStream(vpnInterface!!.fileDescriptor)
+            val outputStream = tunOutput ?: FileOutputStream(vpnInterface!!.fileDescriptor).also { tunOutput = it }
             outputStream.write(packet)
-
-            // Parse for logging and display
-            val packetInfo = parsePacket(packet, isOutgoing = false)
-            if (packetInfo != null) {
-                val protocol = packetInfo["protocol"]
-                val sourcePort = packetInfo["sourcePort"]
-                val destPort = packetInfo["destinationPort"]
-
-                if (BuildConfig.DEBUG) {
-                    when (protocol) {
-                        "SMTP", "IMAP", "IMAPS", "POP3", "POP3S", "ICMP" -> {
-                            Log.i(TAG, "🔍 EMAIL/ICMP PACKET (incoming): $protocol " +
-                                    "${packetInfo["sourceIp"]}:$sourcePort → " +
-                                    "${packetInfo["destinationIp"]}:$destPort")
-                        }
-                    }
-
-                    Log.d(TAG, "📥 zdtun→TUN: ${packetInfo["protocol"]} " +
-                            "${packetInfo["sourceIp"]}:${packetInfo["sourcePort"]} → " +
-                            "${packetInfo["destinationIp"]}:${packetInfo["destinationPort"]}")
-                }
-
-                // Send to Flutter for display (with raw packet for Phase 2 processing)
-                sendPacketToFlutter(packetInfo, packet)
-            }
+            offerForAnalysis(packet, isOutgoing = false)
         } catch (e: Exception) {
             Log.e(TAG, "Error writing to TUN: ${e.message}")
         }
+    }
+
+    // Automatic Private DNS falls back to plain DNS when refused. A chosen resolver does not: it would
+    // leave the phone with no DNS at all, so that choice stands and names stay hidden from detection.
+    private fun usesStrictPrivateDns(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val strict = cm.getLinkProperties(cm.activeNetwork)?.privateDnsServerName != null
+            if (strict) Log.w(TAG, "Strict Private DNS is set, so DNS names stay hidden from detection")
+            strict
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read the Private DNS setting: ${e.message}")
+            false
+        }
+    }
+
+    // The apps that claim any web link, which is what Android itself treats as a browser. The labels
+    // must match resolveOwningApp's, which reads the application's label and not the activity's.
+    private fun findBrowsers(): Set<String> = try {
+        val webLink = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
+        packageManager.queryIntentActivities(webLink, android.content.pm.PackageManager.MATCH_ALL)
+            .map { packageManager.getApplicationLabel(it.activityInfo.applicationInfo).toString() }
+            .toSet()
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not list browsers: ${e.message}")
+        emptySet()
     }
 
     /**
@@ -382,26 +367,20 @@ class ZdtunVpnService : VpnService() {
         return result
     }
 
-    private fun parsePacket(packet: ByteArray, isOutgoing: Boolean = true): Map<String, Any>? {
-        try {
-            if (packet.size < 1) return null
-            val version = (packet[0].toInt() shr 4) and 0x0F
-            return when (version) {
-                4 -> parseIpv4Packet(packet, isOutgoing)
-                6 -> parseIpv6Packet(packet, isOutgoing)
-                else -> null
-            }
+    private fun parsePacket(packet: ByteArray, isOutgoing: Boolean, capturedAtMs: Long): Map<String, Any>? {
+        return try {
+            PacketRecord.fromIpPacket(packet, isOutgoing, PacketRecord.MODE_VPN, ::resolveOwningApp, capturedAtMs)
         } catch (e: Exception) {
             Log.e(TAG, "Error parsing packet: ${e.message}")
-            return null
+            null
         }
     }
 
-    // Cache of "protocol:localPort" -> resolved app label. getConnectionOwnerUid()
-    // is a Binder IPC call to netd — expensive to do on every single packet, but
-    // a given local (ephemeral) port belongs to the same app for the lifetime of
-    // that socket, so this is safe to cache and cheap to keep bounded.
-    private val owningAppCache = ConcurrentHashMap<String, String?>()
+    // Cache of "protocol:localPort:remote" -> resolved app label. getConnectionOwnerUid()
+    // is a Binder IPC call to netd — expensive to do on every single packet. A local
+    // (ephemeral) port belongs to one app only for the lifetime of its socket and can
+    // pass to another app after that, so the remote end is part of the key.
+    private val owningAppCache = ConcurrentHashMap<String, String>()
 
     /**
      * Resolves the installed app that owns a given TCP/UDP flow, using
@@ -422,9 +401,8 @@ class ZdtunVpnService : VpnService() {
         if (sourcePort <= 0 || destPort <= 0) return null
 
         val localPort = if (isOutgoing) sourcePort else destPort
-        val cacheKey = "$transportProtocol:$localPort"
-        owningAppCache[cacheKey]?.let { return it }
-        if (owningAppCache.containsKey(cacheKey)) return null // cached "unresolved"
+        val cacheKey = "$transportProtocol:$localPort:" + if (isOutgoing) "$destIP:$destPort" else "$sourceIP:$sourcePort"
+        owningAppCache[cacheKey]?.let { return if (it == OWNER_UNRESOLVED) null else it }
         if (owningAppCache.size > 1000) owningAppCache.clear()
 
         val resolved = try {
@@ -451,280 +429,8 @@ class ZdtunVpnService : VpnService() {
             null
         }
 
-        owningAppCache[cacheKey] = resolved
+        owningAppCache[cacheKey] = resolved ?: OWNER_UNRESOLVED
         return resolved
-    }
-
-    private fun parseIpv4Packet(packet: ByteArray, isOutgoing: Boolean): Map<String, Any>? {
-        if (packet.size < 20) return null
-
-        val protocol = packet[9].toInt() and 0xFF
-        val sourceIP = "${packet[12].toInt() and 0xFF}.${packet[13].toInt() and 0xFF}." +
-                "${packet[14].toInt() and 0xFF}.${packet[15].toInt() and 0xFF}"
-        val destIP = "${packet[16].toInt() and 0xFF}.${packet[17].toInt() and 0xFF}." +
-                "${packet[18].toInt() and 0xFF}.${packet[19].toInt() and 0xFF}"
-
-        val ihl = (packet[0].toInt() and 0x0F) * 4
-        // Validate IHL - must be at least 20 and within packet bounds
-        if (ihl < 20 || ihl > packet.size) {
-            return null
-        }
-        val protocolName: String
-        var sourcePort = 0
-        var destPort = 0
-        var tcpFlags = ""
-
-        if (ihl + 4 <= packet.size) {
-            when (protocol) {
-                6 -> {
-                    protocolName = "TCP"
-                    sourcePort = ((packet[ihl].toInt() and 0xFF) shl 8) or (packet[ihl + 1].toInt() and 0xFF)
-                    destPort = ((packet[ihl + 2].toInt() and 0xFF) shl 8) or (packet[ihl + 3].toInt() and 0xFF)
-                    tcpFlags = extractTcpFlags(packet, ihl)
-                }
-                17 -> {
-                    protocolName = "UDP"
-                    sourcePort = ((packet[ihl].toInt() and 0xFF) shl 8) or (packet[ihl + 1].toInt() and 0xFF)
-                    destPort = ((packet[ihl + 2].toInt() and 0xFF) shl 8) or (packet[ihl + 3].toInt() and 0xFF)
-                }
-                1 -> protocolName = "ICMP"
-                else -> protocolName = "Other($protocol)"
-            }
-        } else {
-            protocolName = when (protocol) {
-                6 -> "TCP"
-                17 -> "UDP"
-                1 -> "ICMP"
-                else -> "Other($protocol)"
-            }
-        }
-
-        // Determine application name based on port
-        val appName = getApplicationName(protocolName, if (isOutgoing) destPort else sourcePort)
-        val owningApp = if (protocol == 6 || protocol == 17) {
-            resolveOwningApp(protocol, isOutgoing, sourceIP, sourcePort, destIP, destPort)
-        } else null
-
-        return mapOf(
-            "protocol" to protocolName,
-            "sourceIp" to sourceIP,
-            "destinationIp" to destIP,
-            "sourcePort" to sourcePort,
-            "destinationPort" to destPort,
-            "size" to packet.size,
-            "timestamp" to System.currentTimeMillis(),
-            "payload" to "",
-            "direction" to if (isOutgoing) "outgoing" else "incoming",
-            "appName" to appName,
-            "flags" to tcpFlags,
-            "owningApp" to (owningApp ?: "")
-        )
-    }
-
-    /**
-     * TCP flags live in a single byte 13 bytes into the TCP header (RFC 9293 §3.1):
-     * bit 0=FIN, 1=SYN, 2=RST, 3=PSH, 4=ACK, 5=URG (bits 6-7 are ECE/CWR, not used
-     * by any detector here). Space-separated names, matching the format the
-     * libpcap-mode capture path (jni/libpcap_capture.c) already produces, since
-     * AnomalyDetector/RuleEngine's flags.contains("SYN")-style checks are shared
-     * across both capture modes.
-     *
-     * Previously this field was never populated on the VPN-mode path at all —
-     * SYN-flood and connection-flood detection silently never fired for anyone
-     * using unrooted/VPN mode (the default, zero-setup mode), despite the
-     * detectors themselves being fully implemented and README-advertised as
-     * working. Only rooted libpcap-mode users ever got real SYN/connection-flood
-     * detection.
-     */
-    private fun extractTcpFlags(packet: ByteArray, tcpHeaderStart: Int): String {
-        val flagsOffset = tcpHeaderStart + 13
-        if (flagsOffset >= packet.size) return ""
-        val flagsByte = packet[flagsOffset].toInt() and 0xFF
-        return buildString {
-            if (flagsByte and 0x02 != 0) append("SYN ")
-            if (flagsByte and 0x10 != 0) append("ACK ")
-            if (flagsByte and 0x01 != 0) append("FIN ")
-            if (flagsByte and 0x04 != 0) append("RST ")
-            if (flagsByte and 0x08 != 0) append("PSH ")
-            if (flagsByte and 0x20 != 0) append("URG ")
-        }
-    }
-
-    /**
-     * IPv6 fixed header is always exactly 40 bytes (RFC 8200 §3):
-     * version/traffic-class/flow-label (4) | payload length (2) | next header (1)
-     * | hop limit (1) | source (16) | destination (16).
-     *
-     * Extension headers (hop-by-hop, routing, fragment, etc.) aren't walked here —
-     * "next header" is treated as the transport protocol directly, which covers the
-     * overwhelming majority of real traffic (plain TCP/UDP/ICMPv6). Previously this
-     * whole packet class returned null here, so it was tunneled correctly by zdtun
-     * but completely invisible to DPI/anomaly detection/PCAP logging.
-     */
-    private fun parseIpv6Packet(packet: ByteArray, isOutgoing: Boolean): Map<String, Any>? {
-        if (packet.size < 40) return null
-
-        val nextHeader = packet[6].toInt() and 0xFF
-        val sourceIP = formatIpv6Address(packet, 8)
-        val destIP = formatIpv6Address(packet, 24)
-
-        val protocolName: String
-        var sourcePort = 0
-        var destPort = 0
-        var tcpFlags = ""
-
-        if (40 + 4 <= packet.size) {
-            when (nextHeader) {
-                6 -> {
-                    protocolName = "TCP"
-                    sourcePort = ((packet[40].toInt() and 0xFF) shl 8) or (packet[41].toInt() and 0xFF)
-                    destPort = ((packet[42].toInt() and 0xFF) shl 8) or (packet[43].toInt() and 0xFF)
-                    tcpFlags = extractTcpFlags(packet, 40)
-                }
-                17 -> {
-                    protocolName = "UDP"
-                    sourcePort = ((packet[40].toInt() and 0xFF) shl 8) or (packet[41].toInt() and 0xFF)
-                    destPort = ((packet[42].toInt() and 0xFF) shl 8) or (packet[43].toInt() and 0xFF)
-                }
-                58 -> protocolName = "ICMPv6"
-                else -> protocolName = "Other($nextHeader)"
-            }
-        } else {
-            protocolName = when (nextHeader) {
-                6 -> "TCP"
-                17 -> "UDP"
-                58 -> "ICMPv6"
-                else -> "Other($nextHeader)"
-            }
-        }
-
-        val appName = getApplicationName(protocolName, if (isOutgoing) destPort else sourcePort)
-        val owningApp = if (nextHeader == 6 || nextHeader == 17) {
-            resolveOwningApp(nextHeader, isOutgoing, sourceIP, sourcePort, destIP, destPort)
-        } else null
-
-        return mapOf(
-            "protocol" to protocolName,
-            "sourceIp" to sourceIP,
-            "destinationIp" to destIP,
-            "sourcePort" to sourcePort,
-            "destinationPort" to destPort,
-            "size" to packet.size,
-            "timestamp" to System.currentTimeMillis(),
-            "payload" to "",
-            "direction" to if (isOutgoing) "outgoing" else "incoming",
-            "appName" to appName,
-            "flags" to tcpFlags,
-            "owningApp" to (owningApp ?: "")
-        )
-    }
-
-    /** Formats 16 raw bytes starting at [offset] as a zero-compressed IPv6 address string. */
-    private fun formatIpv6Address(packet: ByteArray, offset: Int): String {
-        val groups = IntArray(8) { i ->
-            ((packet[offset + i * 2].toInt() and 0xFF) shl 8) or (packet[offset + i * 2 + 1].toInt() and 0xFF)
-        }
-
-        // Find the longest run of consecutive zero groups (min length 2) to compress with "::".
-        var bestStart = -1
-        var bestLen = 0
-        var curStart = -1
-        var curLen = 0
-        for (i in 0..8) {
-            val isZero = i < 8 && groups[i] == 0
-            if (isZero) {
-                if (curStart == -1) curStart = i
-                curLen++
-            } else {
-                if (curLen > bestLen) {
-                    bestStart = curStart
-                    bestLen = curLen
-                }
-                curStart = -1
-                curLen = 0
-            }
-        }
-        if (bestLen < 2) bestStart = -1 // no worthwhile run to compress
-
-        val sb = StringBuilder()
-        var i = 0
-        while (i < 8) {
-            if (i == bestStart) {
-                sb.append("::")
-                i += bestLen
-                continue
-            }
-            if (sb.isNotEmpty() && !sb.endsWith(":")) sb.append(':')
-            sb.append(Integer.toHexString(groups[i]))
-            i++
-        }
-        return sb.toString()
-    }
-
-    private fun getApplicationName(protocol: String, port: Int): String {
-        return when {
-            // Web protocols
-            protocol == "TCP" && port == 443 -> "HTTPS"
-            protocol == "TCP" && port == 80 -> "HTTP"
-            protocol == "TCP" && port == 8080 -> "HTTP-Proxy"
-            protocol == "TCP" && port == 8443 -> "HTTPS-Alt"
-
-            // DNS
-            protocol == "UDP" && port == 53 -> "DNS"
-            protocol == "TCP" && port == 53 -> "DNS"
-            protocol == "TCP" && port == 853 -> "DNS-over-TLS"
-            protocol == "UDP" && port == 853 -> "DNS-over-TLS"
-
-            // QUIC/HTTP3
-            protocol == "UDP" && port == 443 -> "QUIC/HTTP3"
-
-            // Email
-            protocol == "TCP" && port == 25 -> "SMTP"
-            protocol == "TCP" && port == 587 -> "SMTP-Secure"
-            protocol == "TCP" && port == 465 -> "SMTPS"
-            protocol == "TCP" && port == 110 -> "POP3"
-            protocol == "TCP" && port == 995 -> "POP3S"
-            protocol == "TCP" && port == 143 -> "IMAP"
-            protocol == "TCP" && port == 993 -> "IMAPS"
-
-            // File transfer
-            protocol == "TCP" && port == 21 -> "FTP"
-            protocol == "TCP" && port == 22 -> "SSH/SFTP"
-            protocol == "TCP" && port == 990 -> "FTPS"
-
-            // Remote access
-            protocol == "TCP" && port == 23 -> "Telnet"
-            protocol == "TCP" && port == 3389 -> "RDP"
-            protocol == "TCP" && port == 5900 -> "VNC"
-
-            // Database
-            protocol == "TCP" && port == 3306 -> "MySQL"
-            protocol == "TCP" && port == 5432 -> "PostgreSQL"
-            protocol == "TCP" && port == 27017 -> "MongoDB"
-            protocol == "TCP" && port == 6379 -> "Redis"
-
-            // Messaging & VoIP
-            protocol == "TCP" && port == 5222 -> "XMPP"
-            protocol == "TCP" && port == 5223 -> "XMPP-SSL"
-            protocol == "UDP" && port == 5060 -> "SIP"
-            protocol == "TCP" && port == 5060 -> "SIP"
-            protocol == "UDP" && (port in 10000..20000) -> "RTP/Media"
-
-            // Gaming & Streaming
-            protocol == "TCP" && port == 1935 -> "RTMP"
-            protocol == "UDP" && port == 1935 -> "RTMP"
-
-            // Other common services
-            protocol == "TCP" && port == 119 -> "NNTP"
-            protocol == "TCP" && port == 194 -> "IRC"
-            protocol == "UDP" && port == 123 -> "NTP"
-            protocol == "TCP" && port == 179 -> "BGP"
-            protocol == "UDP" && port == 161 -> "SNMP"
-            protocol == "UDP" && port == 162 -> "SNMP-Trap"
-
-            // Default
-            else -> protocol
-        }
     }
 
     private fun sendPacketToFlutter(packetInfo: Map<String, Any>, rawPacket: ByteArray? = null) {
@@ -736,16 +442,9 @@ class ZdtunVpnService : VpnService() {
                 Log.w(TAG, "PacketAnalysisManager not available: ${e.message}")
                 packetInfo
             }
+            if (BuildConfig.AUTOMATION && skipUi) return
 
-            // EventChannel.EventSink must be called from main thread
-            instanceHandler.post {
-                try {
-                    packetSink?.success(enrichedPacket)
-                    Log.d(TAG, "✅ Packet sent to Flutter UI")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error in EventSink: ${e.message}")
-                }
-            }
+            UiStream.offer(packetSink, enrichedPacket)
         } catch (e: Exception) {
             Log.e(TAG, "Error posting to main thread: ${e.message}")
         }
@@ -756,6 +455,7 @@ class ZdtunVpnService : VpnService() {
         try {
             isRunning = false
             serviceScope.cancel()
+            analysisQueue.stop()
             if (zdtunInitialized) {
                 ZdtunVpn.nativeCleanup()
                 zdtunInitialized = false
@@ -783,6 +483,10 @@ class ZdtunVpnService : VpnService() {
     override fun onDestroy() {
         Log.i(TAG, "Stopping ZdtunVpnService")
         isRunning = false
+
+        // Whatever is still queued has to reach the export before it is finalized
+        analysisQueue.stop()
+        if (BuildConfig.AUTOMATION && soak) SoakLog.stop()
 
         // Stop PacketAnalysisManager (internally calls finalizePcap)
         try {

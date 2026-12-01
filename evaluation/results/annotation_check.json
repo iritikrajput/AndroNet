@@ -1,0 +1,6 @@
+{
+ "annotatedInTsharkVerbose": 1101,
+ "frameCommentPackets": 1101,
+ "annotationStringsInFile": 1101,
+ "capinfos": "\"annotation_check.pcapng\",\"pcapng\",\"rawip\",\"3864\""
+}
